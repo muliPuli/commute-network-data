@@ -1,0 +1,71 @@
+# Rebuilds the offline network snapshot from TfL open data every week and
+# publishes it as a GitHub release, only when the network actually changed.
+name: Build network snapshot
+
+on:
+  schedule:
+    - cron: '17 3 * * 1' # Mondays 03:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: snapshot
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Check the TfL key is set
+        env:
+          TFL_APP_KEY: ${{ secrets.TFL_APP_KEY }}
+        run: |
+          if [ -z "$TFL_APP_KEY" ]; then
+            echo "::error::Add a TFL_APP_KEY repository secret (free key: https://api-portal.tfl.gov.uk)"
+            exit 1
+          fi
+
+      - name: Build from TfL open data
+        env:
+          TFL_APP_KEY: ${{ secrets.TFL_APP_KEY }}
+        run: node scripts/network/build.ts --fresh
+
+      - name: Refuse to publish an incomplete snapshot
+        run: |
+          node -e '
+            const m = require("./dist/network/manifest.json");
+            const s = m.stats;
+            console.log(s);
+            if (s.lines < 600 || s.stops < 20000 || s.patterns < 2000) {
+              console.error("Snapshot looks incomplete (TfL outage or rate limiting?). Not publishing.");
+              process.exit(1);
+            }'
+
+      - name: Publish if the network changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          new=$(node -p 'require("./dist/network/manifest.json").contentHash')
+          old=$(gh release download --pattern manifest.json --output - 2>/dev/null \
+                | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{console.log(JSON.parse(s).contentHash||"")}catch{console.log("")}})' \
+                || true)
+          if [ "$new" = "$old" ]; then
+            echo "The network hasn't changed since the last release. Nothing to publish."
+            exit 0
+          fi
+          v=$(node -p 'require("./dist/network/manifest.json").version')
+          gh release create "v$v" "dist/network/network-$v.db" dist/network/manifest.json \
+            --title "Network $v" --notes-file NOTES.md --latest
+          # Keep the 6 most recent releases.
+          gh release list --limit 100 --json tagName --jq '.[6:][].tagName' \
+            | xargs -r -n1 gh release delete --cleanup-tag --yes
