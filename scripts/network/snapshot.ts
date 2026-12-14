@@ -50,6 +50,38 @@ const MODE_MAP: Record<string, string> = {
 };
 export const toMode = (tfl: string | undefined) => (tfl && MODE_MAP[tfl]) || 'other';
 
+/**
+ * Timetables (added without a schema bump: the tables are new and optional, so
+ * older readers ignore them). One tt_route is one way a journey runs from its
+ * origin: the stops after it, with minutes from the origin. Its schedules hold
+ * the departures from the origin per set of days.
+ */
+export const TIMETABLE_SQL = `
+CREATE TABLE tt_routes (
+  id        INTEGER PRIMARY KEY,
+  line_id   TEXT NOT NULL,
+  direction TEXT NOT NULL,
+  origin    TEXT NOT NULL,
+  last_stop TEXT NOT NULL
+);
+CREATE TABLE tt_stops (
+  route_id INTEGER NOT NULL,
+  seq      INTEGER NOT NULL,
+  stop_id  TEXT NOT NULL,
+  minutes  REAL NOT NULL               -- from the origin's departure
+  , PRIMARY KEY (route_id, seq)
+) WITHOUT ROWID;
+CREATE INDEX tt_stops_stop ON tt_stops(stop_id);
+CREATE TABLE tt_schedules (
+  route_id   INTEGER NOT NULL,
+  days       INTEGER NOT NULL,         -- bit per weekday of the service day, 1 = Sunday … 64 = Saturday
+  school     INTEGER NOT NULL,         -- 0 = any day, 1 = schooldays only, 2 = school holidays only
+  departures TEXT NOT NULL,            -- minutes after the service day's midnight (may pass 1440), comma-separated
+  frequent   TEXT                      -- "from-to:min-max;…" periods run as "every min–max minutes"
+);
+CREATE INDEX tt_schedules_route ON tt_schedules(route_id);
+`;
+
 export const SCHEMA_SQL = `
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE lines (id TEXT PRIMARY KEY, name TEXT NOT NULL, mode TEXT NOT NULL);
@@ -89,7 +121,7 @@ CREATE TABLE shapes (
   polyline  TEXT NOT NULL            -- Google encoded polyline, precision 5
 );
 CREATE INDEX shapes_line ON shapes(line_id);
-`;
+` + TIMETABLE_SQL;
 
 /** FNV-1a, base 36. Content-addressed pattern keys stay stable while a route is unchanged. */
 export function shortHash(s: string): string {
@@ -126,6 +158,90 @@ export function encodePolyline(points: readonly (readonly [number, number])[], p
   return out;
 }
 
+/** TfL timetable response (GET /Line/{id}/Timetable/{fromStopId}?direction=), only the fields we read. */
+export interface TflTimetable {
+  lineId?: string;
+  direction?: string;
+  timetable?: {
+    departureStopId?: string;
+    routes?: {
+      stationIntervals?: { id?: string | number; intervals?: { stopId?: string; timeToArrival?: number }[] }[];
+      schedules?: {
+        name?: string;
+        knownJourneys?: { hour?: string | number; minute?: string | number; intervalId?: string | number }[];
+        periods?: TflPeriod[];
+      }[];
+    }[];
+  };
+}
+
+export interface TflPeriod {
+  type?: string;
+  fromTime?: { hour?: string | number; minute?: string | number };
+  toTime?: { hour?: string | number; minute?: string | number };
+  frequency?: { lowestFrequency?: number; highestFrequency?: number };
+}
+
+const DAY_NAMES: readonly [RegExp, number][] = [
+  [/^su(n|ndays?)?$/, 0],
+  [/^mo(n|ndays?)?$/, 1],
+  [/^tu(e|es|esdays?)?$/, 2],
+  [/^we(d|dnesdays?)?$/, 3],
+  [/^th(u|ur|urs|ursdays?)?$/, 4],
+  [/^fr(i|idays?)?$/, 5],
+  [/^sa(t|turdays?)?$/, 6],
+];
+const dayOf = (word: string) => DAY_NAMES.find(([re]) => re.test(word))?.[1];
+
+/**
+ * The days a TfL schedule runs, as a bitmask of the *service day* (bit 0 =
+ * Sunday). Night schedules are named by the night they start: "Friday
+ * Night/Saturday Morning" is Friday's service, its journeys after 24:00.
+ * Returns null for names it can't read, so they're skipped rather than guessed.
+ *
+ *   "Monday - Friday", "Monday to Thursday", "Mo-Th Nights/Tu-Fr Morning",
+ *   "Saturday (also Good Friday)", "Saturdays and Public Holidays", "Mon-Fri Schooldays",
+ *   "Non-School Friday"
+ */
+export function parseDays(name: string): { days: number; school: 0 | 1 | 2 } | null {
+  const lower = name.toLowerCase();
+  const head = lower.split('/')[0]!.replace(/\(.*?\)/g, ' ');
+  const words = head.split(/[^a-z]+/).filter(Boolean);
+  let days = 0;
+  let from: number | null = null;
+  let range = false;
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i]!;
+    if (w === 'to') {
+      range = true;
+      continue;
+    }
+    const d = dayOf(w);
+    if (d === undefined) continue;
+    if (range && from !== null) {
+      for (let k = from; k !== d; k = (k + 1) % 7) days |= 1 << k;
+      days |= 1 << d;
+      range = false;
+      from = null;
+      continue;
+    }
+    days |= 1 << d;
+    from = d;
+  }
+  // "Mon-Fri": the hyphen splits words above; read ranges written with "-" here.
+  for (const m of head.matchAll(/([a-z]{2,})\s*-\s*([a-z]{2,})/g)) {
+    const a = dayOf(m[1]!);
+    const b = dayOf(m[2]!);
+    if (a === undefined || b === undefined) continue;
+    for (let k = a; k !== b; k = (k + 1) % 7) days |= 1 << k;
+    days |= 1 << b;
+  }
+  if (days === 0) return null;
+  return { days, school: /non-?\s*school/.test(lower) ? 2 : /school/.test(lower) ? 1 : 0 };
+}
+
+const num = (v: string | number | undefined) => (v === undefined || v === '' ? NaN : Number(v));
+
 const tidy = (s: string | undefined | null) =>
   (s ?? '')
     .replace(/&harr;/g, '↔')
@@ -138,6 +254,17 @@ export interface BuildStats {
   stops: number;
   patterns: number;
   shapes: number;
+  /** Timetabled routes (origin + stop list) and departures from their origins, all day types. */
+  timetableRoutes: number;
+  departures: number;
+}
+
+interface TtRoute {
+  lineId: string;
+  direction: string;
+  origin: string;
+  stops: { stopId: string; minutes: number }[];
+  schedules: { days: number; school: 0 | 1 | 2; departures: number[]; frequent: string | null }[];
 }
 
 /**
@@ -155,6 +282,72 @@ export class SnapshotBuilder {
     { lineId: string; direction: string; name: string; stopIds: string[] }
   >();
   private shapes = new Map<string, { lineId: string; direction: string; polyline: string }>();
+  private ttRoutes = new Map<string, TtRoute>();
+  /** Schedule names parseDays couldn't read, with how often they were seen (for the build log). */
+  readonly unknownDays = new Map<string, number>();
+
+  /**
+   * Where to ask for timetables: the first stop of every pattern that isn't a
+   * short working of a longer one, per line and direction. TfL lists the
+   * journeys *starting* at the stop asked for, so these cover each line once.
+   */
+  timetableOrigins(modes: readonly string[]): { lineId: string; direction: string; stopId: string }[] {
+    const groups = groupKeys(this.patterns);
+    const out = new Map<string, { lineId: string; direction: string; stopId: string }>();
+    for (const [key, p] of this.patterns) {
+      if (groups.get(key) !== key) continue;
+      if (!modes.includes(this.lines.get(p.lineId)?.mode ?? '')) continue;
+      const stopId = p.stopIds[0]!;
+      out.set(`${p.lineId}|${p.direction}|${stopId}`, { lineId: p.lineId, direction: p.direction, stopId });
+    }
+    return [...out.values()];
+  }
+
+  addTimetable(res: TflTimetable): void {
+    const lineId = res.lineId;
+    const direction = res.direction;
+    const origin = res.timetable?.departureStopId;
+    if (!lineId || !direction || !origin) return;
+    for (const route of res.timetable?.routes ?? []) {
+      const byInterval = new Map<string, TtRoute>();
+      for (const si of route.stationIntervals ?? []) {
+        const stops = (si.intervals ?? []).flatMap((iv) =>
+          iv.stopId && Number.isFinite(iv.timeToArrival) ? [{ stopId: iv.stopId, minutes: iv.timeToArrival! }] : [],
+        );
+        if (si.id === undefined || stops.length === 0) continue;
+        const all = [{ stopId: origin, minutes: 0 }, ...stops];
+        const key = `${lineId}|${direction}|${shortHash(all.map((x) => `${x.stopId}@${x.minutes}`).join(','))}`;
+        const r = this.ttRoutes.get(key) ?? { lineId, direction, origin, stops: all, schedules: [] };
+        this.ttRoutes.set(key, r);
+        byInterval.set(String(si.id), r);
+      }
+      for (const sch of route.schedules ?? []) {
+        const parsed = parseDays(sch.name ?? '');
+        if (!parsed) {
+          this.unknownDays.set(sch.name ?? '', (this.unknownDays.get(sch.name ?? '') ?? 0) + 1);
+          continue;
+        }
+        const frequent = frequentPeriods(sch.periods ?? []);
+        const deps = new Map<TtRoute, number[]>();
+        for (const j of sch.knownJourneys ?? []) {
+          const r = byInterval.get(String(j.intervalId));
+          const m = num(j.hour) * 60 + num(j.minute);
+          if (!r || !Number.isFinite(m)) continue;
+          const list = deps.get(r) ?? [];
+          list.push(m);
+          deps.set(r, list);
+        }
+        for (const [r, list] of deps) {
+          r.schedules.push({
+            days: parsed.days,
+            school: parsed.school,
+            departures: [...new Set(list)].sort((a, b) => a - b),
+            frequent,
+          });
+        }
+      }
+    }
+  }
 
   add(seq: TflRouteSequence): void {
     const lineId = seq.lineId;
@@ -236,7 +429,8 @@ export class SnapshotBuilder {
     const groups = groupKeys(this.patterns);
     const ps = db.prepare('INSERT INTO pattern_stops (pattern_id, seq, stop_id) VALUES (?, ?, ?)');
     let pid = 0;
-    for (const [key, x] of this.patterns) {
+    // Sorted, so ids (and the build's content hash) don't depend on fetch order.
+    for (const [key, x] of sortedEntries(this.patterns)) {
       pid++;
       const last = x.stopIds[x.stopIds.length - 1]!;
       p.run(pid, key, groups.get(key) ?? key, x.lineId, x.direction, x.name, this.stops.get(last)?.name ?? null, last, x.stopIds.length);
@@ -244,10 +438,34 @@ export class SnapshotBuilder {
     }
 
     const sh = db.prepare('INSERT INTO shapes (line_id, direction, polyline) VALUES (?, ?, ?)');
-    for (const x of this.shapes.values()) sh.run(x.lineId, x.direction, x.polyline);
+    for (const [, x] of sortedEntries(this.shapes)) sh.run(x.lineId, x.direction, x.polyline);
+
+    const tr = db.prepare('INSERT INTO tt_routes (id, line_id, direction, origin, last_stop) VALUES (?, ?, ?, ?, ?)');
+    const ts = db.prepare('INSERT INTO tt_stops (route_id, seq, stop_id, minutes) VALUES (?, ?, ?, ?)');
+    const tsch = db.prepare('INSERT INTO tt_schedules (route_id, days, school, departures, frequent) VALUES (?, ?, ?, ?, ?)');
+    let rid = 0;
+    let departures = 0;
+    for (const [, r] of sortedEntries(this.ttRoutes)) {
+      if (r.schedules.length === 0) continue;
+      rid++;
+      tr.run(rid, r.lineId, r.direction, r.origin, r.stops[r.stops.length - 1]!.stopId);
+      r.stops.forEach((x, i) => ts.run(rid, i, x.stopId, x.minutes));
+      const merged = mergeSchedules(r.schedules).sort((a, b) => a.days - b.days || a.departures.join().localeCompare(b.departures.join()));
+      for (const s of merged) {
+        tsch.run(rid, s.days, s.school, s.departures.join(','), s.frequent);
+        departures += s.departures.length;
+      }
+    }
     db.exec('COMMIT');
 
-    return { lines: this.lines.size, stops: this.stops.size, patterns: this.patterns.size, shapes: this.shapes.size };
+    return {
+      lines: this.lines.size,
+      stops: this.stops.size,
+      patterns: this.patterns.size,
+      shapes: this.shapes.size,
+      timetableRoutes: rid,
+      departures,
+    };
   }
 
   /** "minLat,minLon,maxLat,maxLon" of all stops, so the app knows what the snapshot covers. */
@@ -289,5 +507,42 @@ export function groupKeys(
   }
   return out;
 }
+
+/**
+ * TfL's "FrequencyMinutes" periods as "from-to:min-max;…", minutes after the
+ * service day's midnight (to is exclusive). Period hours before 03:00 belong
+ * to the night after (TfL writes both "0" and "24" for after midnight).
+ */
+export function frequentPeriods(periods: readonly TflPeriod[]): string | null {
+  const out: string[] = [];
+  for (const p of periods ?? []) {
+    if (p.type !== 'FrequencyMinutes' || !p.frequency) continue;
+    const at = (t: TflPeriod['fromTime']) => {
+      const h = num(t?.hour);
+      return (h < 3 ? h + 24 : h) * 60 + num(t?.minute);
+    };
+    const from = at(p.fromTime);
+    const to = at(p.toTime) + 1;
+    const a = p.frequency.lowestFrequency ?? NaN;
+    const b = p.frequency.highestFrequency ?? NaN;
+    if (![from, to, a, b].every(Number.isFinite) || to <= from) continue;
+    out.push(`${from}-${to}:${Math.min(a, b)}-${Math.max(a, b)}`);
+  }
+  return out.length ? out.join(';') : null;
+}
+
+/** One row per distinct timetable: the same departures on several day types become one row with their days combined. */
+function mergeSchedules(list: TtRoute['schedules']): TtRoute['schedules'] {
+  const byContent = new Map<string, TtRoute['schedules'][number]>();
+  for (const s of list) {
+    const key = `${s.school}|${s.frequent}|${s.departures.join(',')}`;
+    const prev = byContent.get(key);
+    if (prev) prev.days |= s.days;
+    else byContent.set(key, { ...s, departures: [...s.departures] });
+  }
+  return [...byContent.values()];
+}
+
+const sortedEntries = <V,>(m: ReadonlyMap<string, V>) => [...m].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
 
 const round6 = (n: number) => Math.round(n * 1e6) / 1e6;

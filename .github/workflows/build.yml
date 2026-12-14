@@ -1,4 +1,4 @@
-# Rebuilds the offline network snapshot from TfL open data every week and
+# Rebuilds the offline network snapshot (with timetables) from TfL open data every week and
 # publishes it as a GitHub release, only when the network actually changed.
 name: Build network snapshot
 
@@ -45,7 +45,7 @@ jobs:
             const m = require("./dist/network/manifest.json");
             const s = m.stats;
             console.log(s);
-            if (s.lines < 600 || s.stops < 20000 || s.patterns < 2000) {
+            if (s.lines < 600 || s.stops < 20000 || s.patterns < 2000 || s.timetableRoutes < 1200) {
               console.error("Snapshot looks incomplete (TfL outage or rate limiting?). Not publishing.");
               process.exit(1);
             }'

@@ -15,13 +15,15 @@ import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } 
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-import { SCHEMA_VERSION, SnapshotBuilder, type TflRouteSequence } from './snapshot.ts';
+import { SCHEMA_VERSION, SnapshotBuilder, type TflRouteSequence, type TflTimetable } from './snapshot.ts';
 
 const ROOT = resolve(import.meta.dirname, '../..');
 const CACHE = join(ROOT, '.cache/tfl');
 const OUT = join(ROOT, 'dist/network');
 const MODES = ['tube', 'dlr', 'overground', 'elizabeth-line', 'tram', 'bus', 'national-rail'];
 const DIRECTIONS = ['outbound', 'inbound'] as const;
+/** App modes TfL publishes timetables for. Its rail lines (Elizabeth line, Overground) come back empty. */
+const TIMETABLE_MODES = ['bus', 'tube', 'dlr', 'tram'];
 const CACHE_MAX_AGE_MS = 7 * 24 * 3600_000;
 const CONCURRENCY = 6;
 
@@ -93,6 +95,23 @@ async function main() {
     if (++done % 100 === 0 || done === jobs.length) console.log(`  ${done}/${jobs.length}`);
   });
 
+  // Timetables: one call per line, direction and origin (journeys starting there).
+  const origins = builder.timetableOrigins(TIMETABLE_MODES);
+  console.log(`${origins.length} timetables`);
+  done = 0;
+  let empty = 0;
+  await pool(origins, CONCURRENCY, async ({ lineId, direction, stopId }) => {
+    const tt = await getJson(
+      `/Line/${encodeURIComponent(lineId)}/Timetable/${encodeURIComponent(stopId)}?direction=${direction}`,
+      `tt-${lineId}-${direction}-${stopId}`,
+    );
+    if (tt && typeof tt === 'object' && 'timetable' in tt) builder.addTimetable(tt as TflTimetable);
+    else empty++;
+    if (++done % 200 === 0 || done === origins.length) console.log(`  ${done}/${origins.length}`);
+  });
+  if (empty) console.log(`  ${empty} origins without a timetable`);
+  if (builder.unknownDays.size) console.warn('  unread schedule names (skipped):', Object.fromEntries(builder.unknownDays));
+
   const now = new Date();
   const version = now.toISOString().replace(/[-:T]/g, '').slice(0, 12); // YYYYMMDDHHmm, UTC
   const file = `network-${version}.db`;
@@ -106,7 +125,7 @@ async function main() {
   // Fingerprint of the network itself (not of version/date), so a publisher can skip
   // releases where nothing changed and phones don't re-download identical data.
   const content = createHash('sha256');
-  for (const table of ['lines', 'stops', 'patterns', 'pattern_stops', 'shapes']) {
+  for (const table of ['lines', 'stops', 'patterns', 'pattern_stops', 'shapes', 'tt_routes', 'tt_stops', 'tt_schedules']) {
     for (const row of db.prepare(`SELECT * FROM ${table} ORDER BY 1, 2`).all()) content.update(JSON.stringify(row));
   }
   const contentHash = content.digest('hex');

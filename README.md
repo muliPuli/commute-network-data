@@ -1,7 +1,7 @@
 # commute-network-data
 
 A weekly snapshot of London's public transport network (stops, lines, route
-patterns and line shapes) as one SQLite file, for an app to download and use
+patterns, line shapes, and bus, Tube, DLR and tram timetables) as one SQLite file, for an app to download and use
 offline. The same public file is served to everyone; downloading it reveals
 nothing about the person using the app.
 
