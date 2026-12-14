@@ -61,12 +61,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          new=$(node -p 'require("./dist/network/manifest.json").contentHash')
+          # The key is the network's hash plus whether a street map is attached, so a release
+          # without the map is replaced even when the network itself is unchanged.
+          key='const m=JSON.parse(s);console.log((m.contentHash||"")+(m.basemap?"+map":""))'
+          new=$(node -e "const s=require('fs').readFileSync('dist/network/manifest.json','utf8');$key")
           old=$(gh release download --pattern manifest.json --output - 2>/dev/null \
-                | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{console.log(JSON.parse(s).contentHash||"")}catch{console.log("")}})' \
+                | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{try{$key}catch{console.log('')}})" \
                 || true)
           if [ "$new" = "$old" ]; then
-            echo "The network hasn't changed since the last release. Nothing to publish."
+            echo "Nothing changed since the last release (network and street map). Nothing to publish."
             exit 0
           fi
           v=$(node -p 'require("./dist/network/manifest.json").version')
