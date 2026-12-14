@@ -1,8 +1,10 @@
 # commute-network-data
 
 A weekly snapshot of London's public transport network (stops, lines, route
-patterns, line shapes, and bus, Tube, DLR and tram timetables) as one SQLite file, for an app to download and use
-offline. The same public file is served to everyone; downloading it reveals
+patterns, line shapes, bus, Tube, DLR and tram timetables, station entrances, and
+walking distances between nearby stops along the streets) as one SQLite file, for an
+app to download and use offline. A London street map (`basemap-*.pmtiles`) is attached
+to each release too. The same public file is served to everyone; downloading it reveals
 nothing about the person using the app.
 
 Latest snapshot: [`releases/latest/download/manifest.json`](../../releases/latest/download/manifest.json)
@@ -17,13 +19,21 @@ Built from TfL's free transport data service, under TfL's
 > Powered by TfL Open Data. Contains OS data © Crown copyright and database rights
 > 2016 and Geomni UK Map data © and database rights [2019].
 
+Walking distances and the street map are built from OpenStreetMap
+([Geofabrik's Greater London extract](https://download.geofabrik.de/europe/united-kingdom/england/greater-london.html)
+and the [Protomaps](https://protomaps.com) planet build), under the
+[Open Database Licence](https://www.openstreetmap.org/copyright):
+
+> © OpenStreetMap contributors
+
 This project is not affiliated with or endorsed by Transport for London.
 
 ## How it's built
 
 `.github/workflows/build.yml` runs every Monday (or on demand): it calls the TfL
 Unified API with a registered key (within TfL's 500 requests/minute limit), runs
-`scripts/network/build.ts`, refuses to publish an incomplete result, and publishes a
+`scripts/network/build.ts` (which also downloads the OpenStreetMap extract and measures
+walks with `walking.ts`), cuts the street map with `basemap.ts`, refuses to publish an incomplete result, and publishes a
 release only when the network content changed. The six newest releases are kept.
 
 The scripts here are copied from the app's repository (`scripts/network`), which is

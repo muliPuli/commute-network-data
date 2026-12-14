@@ -1,4 +1,5 @@
-# Rebuilds the offline network snapshot (with timetables) from TfL open data every week and
+# Rebuilds the offline network snapshot (with timetables, station entrances and walking
+# distances along OpenStreetMap's streets) from TfL open data every week and
 # publishes it as a GitHub release, only when the network actually changed.
 name: Build network snapshot
 
@@ -53,6 +54,12 @@ jobs:
             console.log(s);
             if (s.lines < 600 || s.stops < 20000 || s.patterns < 2000 || s.timetableRoutes < 1200) {
               console.error("Snapshot looks incomplete (TfL outage or rate limiting?). Not publishing.");
+              process.exit(1);
+            }
+            // Walking: entrances from TfL, walks from OpenStreetMap (Geofabrik). Without them
+            // phones would fall back to straight-line guesses, so a failed download must not ship.
+            if (s.entrances < 400 || !(s.walks > 100000)) {
+              console.error("Walking data looks incomplete (entrances or OpenStreetMap download?). Not publishing.");
               process.exit(1);
             }'
 

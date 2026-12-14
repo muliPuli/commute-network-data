@@ -50,6 +50,64 @@ const MODE_MAP: Record<string, string> = {
 };
 export const toMode = (tfl: string | undefined) => (tfl && MODE_MAP[tfl]) || 'other';
 
+/** TfL stop point tree (GET /StopPoint/{id}), only the fields we read. */
+export interface TflStopPointTree {
+  naptanId?: string;
+  stopType?: string;
+  lat?: number;
+  lon?: number;
+  children?: TflStopPointTree[];
+}
+
+/**
+ * A station's entrances. TfL answers with the whole interchange and doesn't
+ * always file entrances under their own station (Bank: the Tube's 13 sit
+ * under the DLR), but their ids carry the station's code: 940GZZLUBNK's are
+ * 4900ZZLUBNK2, 4900ZZLUBNK3… So: entrances named for the station, wherever
+ * they are; else those under the station's node. Never the rest of the
+ * interchange (Canary Wharf: 10 entrances, 4 of them the DLR's).
+ */
+export function entrancesOf(tree: TflStopPointTree, stopId: string): { lat: number; lon: number }[] {
+  const all: { node: TflStopPointTree; under: boolean }[] = [];
+  const walk = (n: TflStopPointTree, under: boolean) => {
+    const here = under || n.naptanId === stopId;
+    if (/Entrance$/.test(n.stopType ?? '') && typeof n.lat === 'number' && typeof n.lon === 'number') all.push({ node: n, under: here });
+    for (const c of n.children ?? []) walk(c, here);
+  };
+  walk(tree, false);
+  const prefix = `4900${stopId.slice(4)}`;
+  const named = all.filter((e) => e.node.naptanId?.startsWith(prefix));
+  const picked = named.length > 0 ? named : all.filter((e) => e.under);
+  const out = new Map<string, { lat: number; lon: number }>();
+  for (const { node } of picked) {
+    const lat = round6(node.lat!);
+    const lon = round6(node.lon!);
+    out.set(`${lat},${lon}`, { lat, lon });
+  }
+  return [...out.values()].sort((a, b) => a.lat - b.lat || a.lon - b.lon);
+}
+
+/**
+ * Walking (added without a schema bump, like timetables): station entrances,
+ * and walking distances between stops along OpenStreetMap's paths (see
+ * walking.ts). Older readers ignore both; without them the app measures
+ * straight lines to the stop's point.
+ */
+export const WALKING_SQL = `
+CREATE TABLE entrances (
+  stop_id TEXT NOT NULL,
+  lat     REAL NOT NULL,
+  lon     REAL NOT NULL
+);
+CREATE INDEX entrances_stop ON entrances(stop_id);
+CREATE TABLE walks (
+  from_stop TEXT NOT NULL,
+  to_stop   TEXT NOT NULL,
+  metres    INTEGER NOT NULL,
+  PRIMARY KEY (from_stop, to_stop)
+) WITHOUT ROWID;
+`;
+
 /**
  * Timetables (added without a schema bump: the tables are new and optional, so
  * older readers ignore them). One tt_route is one way a journey runs from its
@@ -121,7 +179,7 @@ CREATE TABLE shapes (
   polyline  TEXT NOT NULL            -- Google encoded polyline, precision 5
 );
 CREATE INDEX shapes_line ON shapes(line_id);
-` + TIMETABLE_SQL;
+` + TIMETABLE_SQL + WALKING_SQL;
 
 /** FNV-1a, base 36. Content-addressed pattern keys stay stable while a route is unchanged. */
 export function shortHash(s: string): string {
@@ -257,6 +315,9 @@ export interface BuildStats {
   /** Timetabled routes (origin + stop list) and departures from their origins, all day types. */
   timetableRoutes: number;
   departures: number;
+  /** Station entrances stored, and stop-to-stop walks measured along streets (0 without OpenStreetMap). */
+  entrances: number;
+  walks?: number;
 }
 
 interface TtRoute {
@@ -283,6 +344,7 @@ export class SnapshotBuilder {
   >();
   private shapes = new Map<string, { lineId: string; direction: string; polyline: string }>();
   private ttRoutes = new Map<string, TtRoute>();
+  private entrances = new Map<string, { lat: number; lon: number }[]>();
   /** Schedule names parseDays couldn't read, with how often they were seen (for the build log). */
   readonly unknownDays = new Map<string, number>();
 
@@ -301,6 +363,18 @@ export class SnapshotBuilder {
       out.set(`${p.lineId}|${p.direction}|${stopId}`, { lineId: p.lineId, direction: p.direction, stopId });
     }
     return [...out.values()];
+  }
+
+  /** Stations (not bus stops) the timetables call at, in the given modes: where to ask for entrances. */
+  timetabledStations(modes: readonly string[]): string[] {
+    const ids = new Set<string>();
+    for (const r of this.ttRoutes.values()) for (const x of r.stops) ids.add(x.stopId);
+    return [...ids].filter((id) => [...(this.stops.get(id)?.modes ?? [])].some((m) => m !== 'bus' && modes.includes(m))).sort();
+  }
+
+  addEntrances(stopId: string, tree: TflStopPointTree): void {
+    const list = entrancesOf(tree, stopId);
+    if (list.length > 0 && this.stops.has(stopId)) this.entrances.set(stopId, list);
   }
 
   addTimetable(res: TflTimetable): void {
@@ -456,9 +530,16 @@ export class SnapshotBuilder {
         departures += s.departures.length;
       }
     }
+    const en = db.prepare('INSERT INTO entrances (stop_id, lat, lon) VALUES (?, ?, ?)');
+    let entrances = 0;
+    for (const [id, list] of sortedEntries(this.entrances)) {
+      for (const e of list) en.run(id, e.lat, e.lon);
+      entrances += list.length;
+    }
     db.exec('COMMIT');
 
     return {
+      entrances,
       lines: this.lines.size,
       stops: this.stops.size,
       patterns: this.patterns.size,

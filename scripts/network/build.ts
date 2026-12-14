@@ -15,7 +15,8 @@ import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } 
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-import { SCHEMA_VERSION, SnapshotBuilder, type TflRouteSequence, type TflTimetable } from './snapshot.ts';
+import { SCHEMA_VERSION, SnapshotBuilder, type TflRouteSequence, type TflStopPointTree, type TflTimetable } from './snapshot.ts';
+import { computeWalks, readWalkNet, type WalkStop } from './walking.ts';
 
 const ROOT = resolve(import.meta.dirname, '../..');
 const CACHE = join(ROOT, '.cache/tfl');
@@ -25,6 +26,11 @@ const DIRECTIONS = ['outbound', 'inbound'] as const;
 /** App modes TfL publishes timetables for. Its rail lines (Elizabeth line, Overground) come back empty. */
 const TIMETABLE_MODES = ['bus', 'tube', 'dlr', 'tram'];
 const CACHE_MAX_AGE_MS = 7 * 24 * 3600_000;
+/** Stations whose entrances are fetched: the timetabled ones that aren't bus stops. */
+const ENTRANCE_MODES = ['tube', 'dlr', 'tram', 'overground', 'elizabeth'];
+/** OpenStreetMap for Greater London (Geofabrik, updated daily). OSM_PBF overrides it (a local file). */
+const OSM_URL = 'https://download.geofabrik.de/europe/united-kingdom/england/greater-london-latest.osm.pbf';
+const OSM_CACHE = join(ROOT, '.cache/osm/greater-london-latest.osm.pbf');
 const CONCURRENCY = 6;
 
 const fresh = process.argv.includes('--fresh');
@@ -110,6 +116,13 @@ async function main() {
     if (++done % 200 === 0 || done === origins.length) console.log(`  ${done}/${origins.length}`);
   });
   if (empty) console.log(`  ${empty} origins without a timetable`);
+  // Entrances: one stop point tree per station.
+  const stations = builder.timetabledStations(ENTRANCE_MODES);
+  console.log(`${stations.length} stations: entrances`);
+  await pool(stations, CONCURRENCY, async (id) => {
+    const tree = await getJson(`/StopPoint/${encodeURIComponent(id)}`, `sp-${id}`);
+    if (tree && typeof tree === 'object') builder.addEntrances(id, tree as TflStopPointTree);
+  });
   if (builder.unknownDays.size) console.warn('  unread schedule names (skipped):', Object.fromEntries(builder.unknownDays));
 
   const now = new Date();
@@ -122,10 +135,15 @@ async function main() {
   const attribution =
     'Powered by TfL Open Data. Contains OS data © Crown copyright and database rights 2016 and Geomni UK Map data © and database rights [2019].';
   const stats = builder.write(db, { version, createdAt: now.toISOString(), source: 'tfl', attribution });
+  const osm = await osmExtract();
+  if (osm) {
+    stats.walks = addWalks(db, osm);
+    db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)').run('walkAttribution', 'Walking distances: © OpenStreetMap contributors (ODbL)');
+  } else console.warn('No OpenStreetMap extract: changes keep the straight-line guess.');
   // Fingerprint of the network itself (not of version/date), so a publisher can skip
   // releases where nothing changed and phones don't re-download identical data.
   const content = createHash('sha256');
-  for (const table of ['lines', 'stops', 'patterns', 'pattern_stops', 'shapes', 'tt_routes', 'tt_stops', 'tt_schedules']) {
+  for (const table of ['lines', 'stops', 'patterns', 'pattern_stops', 'shapes', 'tt_routes', 'tt_stops', 'tt_schedules', 'entrances', 'walks']) {
     for (const row of db.prepare(`SELECT * FROM ${table} ORDER BY 1, 2`).all()) content.update(JSON.stringify(row));
   }
   const contentHash = content.digest('hex');
@@ -146,6 +164,51 @@ async function main() {
   };
   writeFileSync(join(OUT, 'manifest.json'), JSON.stringify(manifest, null, 2));
   console.log(`\n${file}: ${(bytes.length / 1e6).toFixed(1)} MB`, stats);
+}
+
+/** The London extract: OSM_PBF, else a cached download younger than a week (refetched with --fresh). */
+async function osmExtract(): Promise<string | null> {
+  if (process.env.OSM_PBF) return process.env.OSM_PBF;
+  if (!fresh && existsSync(OSM_CACHE) && Date.now() - statSync(OSM_CACHE).mtimeMs < CACHE_MAX_AGE_MS) return OSM_CACHE;
+  console.log('Downloading OpenStreetMap (Greater London)…');
+  const res = await fetch(OSM_URL).catch(() => null);
+  if (!res?.ok) {
+    console.warn(`  OpenStreetMap download failed${res ? `: HTTP ${res.status}` : ''}`);
+    return existsSync(OSM_CACHE) ? OSM_CACHE : null;
+  }
+  mkdirSync(join(ROOT, '.cache/osm'), { recursive: true });
+  writeFileSync(OSM_CACHE, Buffer.from(await res.arrayBuffer()));
+  return OSM_CACHE;
+}
+
+/** Measure walks between nearby timetabled stops (entrance to entrance where known) and store them. */
+function addWalks(db: DatabaseSync, osm: string): number {
+  const t0 = Date.now();
+  const net = readWalkNet(osm);
+  const rows = db
+    .prepare('SELECT id, lat, lon, parent, modes FROM stops WHERE id IN (SELECT DISTINCT stop_id FROM tt_stops) ORDER BY id')
+    .all() as { id: string; lat: number; lon: number; parent: string | null; modes: string }[];
+  const doors = new Map<string, { lat: number; lon: number }[]>();
+  for (const e of db.prepare('SELECT stop_id, lat, lon FROM entrances').all() as { stop_id: string; lat: number; lon: number }[]) {
+    const l = doors.get(e.stop_id);
+    if (l) l.push({ lat: e.lat, lon: e.lon });
+    else doors.set(e.stop_id, [{ lat: e.lat, lon: e.lon }]);
+  }
+  const stops: WalkStop[] = rows.map((r) => ({
+    id: r.id,
+    lat: r.lat,
+    lon: r.lon,
+    parent: r.parent,
+    bus: r.modes === 'bus',
+    access: doors.get(r.id) ?? [{ lat: r.lat, lon: r.lon }],
+  }));
+  const { walks, stats } = computeWalks(net, stops);
+  db.exec('BEGIN');
+  const ins = db.prepare('INSERT INTO walks (from_stop, to_stop, metres) VALUES (?, ?, ?)');
+  for (const w of walks) ins.run(w.from, w.to, w.metres);
+  db.exec('COMMIT');
+  console.log(`Walks: ${walks.length} in ${((Date.now() - t0) / 1000).toFixed(0)} s`, stats);
+  return walks.length;
 }
 
 main().catch((e: unknown) => {
