@@ -26,7 +26,20 @@ and the [Protomaps](https://protomaps.com) planet build), under the
 
 > © OpenStreetMap contributors
 
-This project is not affiliated with or endorsed by Transport for London.
+National Rail timetables (`rail-*.db`, when a release carries one) are built from
+National Rail Enquiries' Darwin timetable files, received through the
+[Rail Data Marketplace](https://raildata.org.uk), under NRE's terms (based on the Open
+Government Licence v2.0). Station positions come from
+[NaPTAN](https://www.gov.uk/government/publications/national-public-transport-access-node-schema),
+Department for Transport, under the
+[Open Government Licence v3.0](https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/).
+Anyone using this data must show:
+
+> Powered by [National Rail Enquiries](https://www.nationalrail.co.uk).
+> Contains public sector information licensed under the Open Government Licence v3.0.
+
+This project is not affiliated with or endorsed by Transport for London or National Rail
+Enquiries.
 
 ## How it's built
 
