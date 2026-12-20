@@ -1,0 +1,125 @@
+# Builds the National Rail timetable pack from the newest Darwin timetable files that
+# the Rail Data Marketplace delivers to our Cloud Storage bucket, and attaches it to the
+# latest network release (rail-*.db plus a `rail` entry in manifest.json). Runs every
+# morning, and after each network build, so a new network release gets rail too.
+name: Build rail pack
+
+on:
+  schedule:
+    - cron: '47 5 * * *' # daily 05:47 UTC, after Darwin's overnight timetable
+  workflow_run:
+    workflows: ['Build network snapshot']
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write # to prove to Google that this run belongs to this repository
+
+concurrency:
+  group: snapshot # never at the same time as the network build: both edit the release
+  cancel-in-progress: false
+
+env:
+  BUCKET: commute-rail-commute-rail
+  WIF_PROVIDER: projects/88735022835/locations/global/workloadIdentityPools/github/providers/commute-network-data
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  rail:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Newest Darwin timetable, and whether the latest release already has it
+        id: plan
+        run: |
+          set -euo pipefail
+          tt=$(gcloud storage ls "gs://$BUCKET/**" | grep -E '/PPTimetable_[0-9]{14}_v8\.xml\.gz$' \
+                | awk -F/ '{print $NF, $0}' | sort | tail -1 | cut -d' ' -f2 || true)
+          if [ -z "$tt" ]; then
+            echo "::warning::No Darwin timetable in the bucket yet."
+            echo "build=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          id=$(basename "$tt" | cut -d_ -f2)
+          tag=$(gh release view --json tagName --jq .tagName)
+          mkdir -p dist/network .cache/rail
+          gh release download "$tag" --pattern manifest.json --dir dist/network --clobber
+          have=$(node -p 'require("./dist/network/manifest.json").rail?.version ?? ""')
+          echo "timetable $id, release $tag has rail '${have}'"
+          if [ "$have" = "$id" ] && [ "${{ github.event_name }}" != "workflow_dispatch" ]; then
+            echo "Already published. Nothing to do."
+            echo "build=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          gcloud storage cp "$tt" "${tt%_v8.xml.gz}_ref_v4.xml.gz" .cache/rail/
+          net=$(node -p 'require("./dist/network/manifest.json").file')
+          gh release download "$tag" --pattern "$net" --dir dist/network --clobber
+          { echo "build=true"; echo "tag=$tag"; echo "id=$id"; echo "week=$(date -u +%G-%V)"; } >> "$GITHUB_OUTPUT"
+
+      # The OpenStreetMap extract (for walks at stations) and NaPTAN change slowly:
+      # fetched once a week, not every day.
+      - uses: actions/cache@v4
+        if: steps.plan.outputs.build == 'true'
+        with:
+          path: |
+            .cache/osm
+            .cache/naptan
+          key: rail-inputs-${{ steps.plan.outputs.week }}
+
+      - name: OpenStreetMap extract
+        if: steps.plan.outputs.build == 'true'
+        run: |
+          set -euo pipefail
+          f=.cache/osm/greater-london-latest.osm.pbf
+          if [ ! -s "$f" ]; then
+            mkdir -p .cache/osm
+            curl -sfL -o "$f" https://download.geofabrik.de/europe/united-kingdom/england/greater-london-latest.osm.pbf
+          fi
+          ls -l "$f"
+
+      - name: Build the rail pack
+        if: steps.plan.outputs.build == 'true'
+        run: node scripts/rail/build.ts
+
+      - name: Refuse to publish an incomplete pack
+        if: steps.plan.outputs.build == 'true'
+        run: |
+          node -e '
+            const r = require("./dist/rail/manifest.json"), s = r.stats;
+            const today = new Date().toISOString().slice(0, 10);
+            console.log(s, r.dates);
+            if (s.routes < 8000 || s.stops < 2000 || s.schedules < 8000) {
+              console.error("Rail pack looks incomplete. Not publishing."); process.exit(1);
+            }
+            if (!(s.walks > 2000)) {
+              console.error("Walks at stations missing (OpenStreetMap download?). Not publishing."); process.exit(1);
+            }
+            if (!r.dates.some((d) => d >= today)) {
+              console.error("Timetable has no dates from today on (stale delivery?). Not publishing."); process.exit(1);
+            }'
+
+      - name: Attach to the latest release
+        if: steps.plan.outputs.build == 'true'
+        run: |
+          set -euo pipefail
+          tag=${{ steps.plan.outputs.tag }}
+          file=$(node -p 'require("./dist/network/manifest.json").rail.file')
+          # The rail file first, then the manifest that points at it, so phones never
+          # see a manifest naming a file that isn't there yet.
+          gh release upload "$tag" "dist/network/$file" --clobber
+          gh release upload "$tag" dist/network/manifest.json --clobber
+          # Then drop older rail packs from this release.
+          gh release view "$tag" --json assets --jq '.assets[].name' \
+            | grep -E '^rail-[0-9]{14}\.db$' | grep -vx "$file" \
+            | xargs -r -n1 gh release delete-asset "$tag" --yes

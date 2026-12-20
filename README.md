@@ -49,5 +49,11 @@ Unified API with a registered key (within TfL's 500 requests/minute limit), runs
 walks with `walking.ts`), cuts the street map with `basemap.ts`, refuses to publish an incomplete result, and publishes a
 release only when the network content changed. The six newest releases are kept.
 
+`.github/workflows/rail.yml` runs every morning and after each network build: it reads
+the newest Darwin timetable files that the Rail Data Marketplace delivers to a private
+Cloud Storage bucket (signing in with GitHub's identity token, so no key is stored),
+builds `rail-*.db` with `scripts/rail/build.ts` against the latest network release,
+refuses to publish an incomplete or out-of-date pack, and attaches it to that release.
+
 The scripts here are copied from the app's repository (`scripts/network`), which is
 where they are edited.
