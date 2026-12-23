@@ -38,8 +38,16 @@ Anyone using this data must show:
 > Powered by [National Rail Enquiries](https://www.nationalrail.co.uk).
 > Contains public sector information licensed under the Open Government Licence v3.0.
 
-This project is not affiliated with or endorsed by Transport for London or National Rail
-Enquiries.
+Budapest's network (release `budapest`) is built from the public GTFS timetable of
+[BKK](https://opendata.bkk.hu/data-sources), under the
+[Creative Commons Attribution 4.0 licence](https://creativecommons.org/licenses/by/4.0/).
+It is changed from the original: converted to SQLite, with times rounded to half a minute
+and rare diversions grouped with their main route. Anyone using this data must show:
+
+> Data source: BKK Zrt., CC BY 4.0
+
+This project is not affiliated with or endorsed by Transport for London, National Rail
+Enquiries or BKK.
 
 ## How it's built
 
@@ -54,6 +62,10 @@ the newest Darwin timetable files that the Rail Data Marketplace delivers to a p
 Cloud Storage bucket (signing in with GitHub's identity token, so no key is stored),
 builds `rail-*.db` with `scripts/rail/build.ts` against the latest network release,
 refuses to publish an incomplete or out-of-date pack, and attaches it to that release.
+
+`.github/workflows/cities.yml` runs every morning: for each city in
+`scripts/gtfs/cities.ts` it builds the city's network from its GTFS timetable, refuses an
+incomplete one, and updates the release named after the city only when its content changed.
 
 The scripts here are copied from the app's repository (`scripts/network`), which is
 where they are edited.

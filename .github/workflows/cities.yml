@@ -1,0 +1,56 @@
+# Builds the network pack of each city that publishes a GTFS timetable (scripts/gtfs/cities.ts)
+# and keeps it in one release per city, tagged with the city's id. Runs every morning;
+# publishes only when the timetable's content changed.
+name: Build city networks
+
+on:
+  schedule:
+    - cron: '23 4 * * *' # daily 04:23 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  city:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        city: [budapest]
+    concurrency:
+      group: city-${{ matrix.city }}
+      cancel-in-progress: false
+    env:
+      CITY: ${{ matrix.city }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Build (refuses an incomplete or finished timetable)
+        run: node scripts/gtfs/build.ts "$CITY"
+
+      - name: Publish if it changed
+        run: |
+          set -euo pipefail
+          cd "dist/network/$CITY"
+          new=$(jq -r .contentHash manifest.json)
+          file=$(jq -r .file manifest.json)
+          if gh release view "$CITY" >/dev/null 2>&1; then
+            old=$(gh release download "$CITY" --pattern manifest.json --output - 2>/dev/null | jq -r .contentHash || true)
+            if [ "$new" = "$old" ]; then echo "Nothing changed."; exit 0; fi
+          else
+            # Never "latest": that is London's, which the app finds by that name.
+            gh release create "$CITY" --latest=false --title "$CITY" --notes "Offline network of $CITY, updated in place. See the README for licences."
+          fi
+          # The network first, then the manifest that points at it.
+          gh release upload "$CITY" "$file" --clobber
+          gh release upload "$CITY" manifest.json --clobber
+          # Keep the previous network: a phone may have just read the old manifest.
+          gh release view "$CITY" --json assets --jq '[.assets[].name | select(test("^network-[0-9]{12}[.]db$"))] | sort | reverse | .[2:][]' \
+            | xargs -r -n1 gh release delete-asset "$CITY" --yes

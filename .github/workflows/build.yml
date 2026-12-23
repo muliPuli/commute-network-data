@@ -82,6 +82,6 @@ jobs:
           v=$(node -p 'require("./dist/network/manifest.json").version')
           gh release create "v$v" "dist/network/network-$v.db" dist/network/basemap-*.pmtiles dist/network/manifest.json \
             --title "Network $v" --notes-file NOTES.md --latest
-          # Keep the 6 most recent releases.
-          gh release list --limit 100 --json tagName --jq '.[6:][].tagName' \
+          # Keep the 6 most recent London releases (v…); other cities' releases have their own tag.
+          gh release list --limit 100 --json tagName --jq '[.[].tagName | select(test("^v[0-9]+$"))] | .[6:][]' \
             | xargs -r -n1 gh release delete --cleanup-tag --yes
